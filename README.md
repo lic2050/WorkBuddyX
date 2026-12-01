@@ -1,32 +1,22 @@
 # WorkBuddyX
 
-给 **WorkBuddy** 加两件事：
+给 **WorkBuddy 桌面客户端**加两件事：
 
 - 侧边栏底部一张 Credits 余额卡片：可用额度、总额、剩余百分比和进度条（悬停时描边与进度条都使用流光同一套渐变色，点卡片打开设置）；
 - AI 工作时，输入框外框出现匀速旋转的渐变光环（Canvas，圆角矩形等周长速度算法，固定 22px 圆角）。
 
-提供两种载体，UI 与逻辑共用同一份代码：
-
-| 载体 | 文件 | 适用场景 |
-|---|---|---|
-| **桌面客户端**（推荐） | `client/injector.mjs` | 直接用 WorkBuddy.app 时 |
-| 网页端用户脚本 | `WorkBuddyX.user.js` | 用浏览器打开 Web 版时 |
+只有一个载体：WorkBuddy.app（Electron）。脚本由 `client/injector.mjs` 通过 CDP 注入渲染层。
 
 ## 余额从哪里来
 
-脚本**不碰你的登录 token，也不需要另填 API Key**。它观察和复用 WorkBuddy 自己发出的计费请求：
+脚本**不碰你的登录 token，也不需要另填 API Key**。Electron 渲染层本身不发计费请求（是主进程发的），所以脚本直接走客户端内置的 SDK 桥：
 
 | 账户类型 | 接口 | 字段 |
 |---|---|---|
 | 个人版 | `POST /billing/meter/get-user-resource-summary` | `data.Packages[].CycleRemainCapacity` / `CycleTotalCapacity` |
-| 企业版 | `POST /v2/billing/meter/get-enterprise-user-usage`（带 `X-Enterprise-Id`） | `data.limit_num` / `data.used_num` |
+| 企业版 | `POST /v2/billing/meter/get-enterprise-user-usage` | `data.limit_num` / `data.used_num` |
 
-两种载体拿数据的方式不同：
-
-- **桌面客户端**：渲染层根本不发这些 HTTP 请求，是主进程在发。所以脚本直接走 SDK 桥 `window.wb.http.post('/billing/meter/get-user-resource-summary')`，由主进程带鉴权代发，同样不碰 token。
-- **网页端**：hook 页面的 `fetch` / `XMLHttpRequest`，捕获这两个请求的 URL、headers 和响应，天然继承页面已有的登录态。定时刷新时复用同一请求模板。
-
-两条路都失败时，退回读取用户菜单里已经渲染出的 Credits 数字。
+调用方式是 `window.wb.http.post('/billing/meter/get-user-resource-summary', {})`，由主进程带鉴权代发，脚本全程不接触凭证。SDK 在壳启动后才创建，脚本会等它最多 6 秒；已有读数时不会因为一次读取失败就把卡片降级。
 
 ---
 
@@ -82,7 +72,7 @@ client/injector.mjs  ──注入──▶  file://…/renderer/index.html
 
 ## 验证
 
-已用 Chromium CDP 做过端到端验证：注入后 `window.__WBX_CLIENT__ === true`，侧边栏出现余额卡片（DOM 路径读到 `1,234 Credits`），余额卡片与流光 canvas 均正常创建，识别到 `.send-button--stop` 后流光 opacity 升到 1。
+已用 Chromium CDP 做过端到端验证：注入后 `window.__WBX_CLIENT__ === true`，侧边栏出现余额卡片（读数为 `1,234 / 2,000` 这类真实 Credits），余额卡片与流光 canvas 均正常创建，识别到 `.send-button--stop` 后流光 opacity 升到 1。
 
 客户端侧已确认开关生效——主进程日志会打印：
 
@@ -98,56 +88,37 @@ client/injector.mjs  ──注入──▶  file://…/renderer/index.html
 
 ---
 
-# 网页端用户脚本
-
-单文件、零依赖，Tampermonkey / Violentmonkey 均可安装。
-
-## 安装
-
-1. 在浏览器安装 [Tampermonkey](https://www.tampermonkey.net/) 或 [Violentmonkey](https://violentmonkey.github.io/)。
-2. 新建用户脚本，把 `WorkBuddyX.user.js` 的全部内容粘贴进去并保存。
-3. 打开 WorkBuddy Web 端页面，确认脚本管理器图标上出现启用数字。
-
-默认 `@match` 覆盖 `www.workbuddy.cn`、`staging.workbuddy.cn`、`open.workbuddy.cn`、`workbuddy.cn` 和 `localhost`（Web 应用实际位于 `/agents/*` 路径，通配符已覆盖）。若入口在别的域名，请在脚本头部补一条 `@match`。
-
-## 配置
+# 配置
 
 点侧边栏的余额卡片（或按 `Alt + W`）：
 
-- **账户与余额**：显示当前 Credits 值和读取来源（客户端 / 网络 / 页面），可手动刷新。
+- **账户与余额**：显示当前 Credits 值和读取状态，可手动刷新。
 - **余额卡片**：常驻显示（无开关），每 60 秒刷新，窗口重新获得焦点时也刷新。
 - **输入框流光**：开关、旋转速度（0.3×–2.5×）、四套配色（星途 / 冰川 / 暮霞 / 赛博）。
 - **强制运行（调试）**：让流光一直显示，便于确认挂载位置。
+- **更新**：打开设置页时检查 GitHub Release，只提示并打开 Release 页面。
 
-挂载点是自动探测的，客户端与网页端通用：侧边栏 `.conversation-sidebar`，输入框首页为 `.cr-input-box__main`、会话内为 `.conversation-input__box`，运行态由 `.send-button--stop` 判断。前端改版导致失效时脚本会自动重试，不需要手动配置。
+挂载点是自动探测的：侧边栏 `.conversation-sidebar`，输入框首页为 `.cr-input-box__main`、会话内为 `.conversation-input__box`，运行态由 `.send-button--stop` 判断。前端改版导致失效时脚本会自动重试，不需要手动配置。
 
 ## 实现的几个取舍
 
 | 方面 | 做法 |
 |---|---|
-| 余额来源 | WorkBuddy 自身 Credits 计费接口（客户端走 SDK 桥 / 网页嗅探请求）或页面已渲染的数字 |
-| 设置存储 | localStorage（Tampermonkey 下同时写 GM 存储） |
-| 设置入口 | 点余额卡片 / `Alt + W`，`Esc` 关闭；关掉卡片后左下角出现浮动齿轮 |
+| 余额来源 | 客户端 SDK 桥 `window.wb.http` → WorkBuddy 自身 Credits 计费接口 |
+| 设置存储 | localStorage（`workbuddy-x.settings.v2`） |
+| 设置入口 | 点余额卡片 / `Alt + W`，`Esc` 关闭；卡片挂不上时左下角出现浮动齿轮兜底 |
 | 自动更新 | 只提示新版本并打开 Release 页面 |
-
-## 本地验证
-
-`demo.html` 是模拟 WorkBuddy 界面的测试页，内置 Credits 徽章。浏览器直接打开即可看到侧边栏卡片和输入框流光；点「模拟 AI 开始工作」验证运行态切换。它演示的是 DOM 兜底路径，真实页面走网络嗅探路径。
 
 ## 常见问题
 
 **余额一直显示「读取中…」或「余额读取失败」**
 
-- 页面可能还没加载账户信息，刷新或点设置里的「刷新」；
-- 企业账户需要页面自己带上 `X-Enterprise-Id`，脚本只复用，不会伪造。
+- 客户端可能还没加载账户信息，点设置里的「刷新」或重启客户端；
+- SDK 桥（`window.wb`）在壳启动后才创建，脚本最多等 6 秒，之后每次刷新会重试。
 
 **找不到侧边栏 / 输入框**
 
 脚本会在页面加载后自动重试约 30 秒，并对输入框做尺寸校验（避免把光环挂到整页容器上）。切换首页 / 会话内视图时会自动重新挂载。
-
-**余额一直显示「读取中…」**
-
-桌面客户端的 SDK（`window.wb`）在壳启动后才创建，脚本会等它最多 20 秒。若仍读不到，点设置里的「刷新」。
 
 **流光不转**
 
@@ -155,11 +126,10 @@ client/injector.mjs  ──注入──▶  file://…/renderer/index.html
 
 ## 文件
 
-- `client/injector.mjs` — 桌面客户端注入守护进程（CDP）。
+- `client/injector.mjs` — 注入守护进程（CDP）。
 - `client/wbx.mjs` — 安装 / 状态 / 卸载 CLI。
 - `client/WorkBuddyX Installer.app` — 双击安装（绕过命令沙箱注册 LaunchAgent）。
 - `client/重启 WorkBuddy.app` — 双击重启客户端，让端口生效。
 - `client/install.command` — 终端里的等价安装脚本。
-- `WorkBuddyX.user.js` — 共用脚本本体（v1.2.9），无外部依赖；客户端与网页端同一份代码。
-- `demo.html` — 本地模拟测试页。
+- `WorkBuddyX.user.js` — 注入脚本本体（v1.3.0），无外部依赖；文件名沿用旧版，内容只面向桌面客户端。
 - `README.md` — 本文档。

@@ -1,38 +1,18 @@
-// ==UserScript==
-// @name         WorkBuddyX — Balance & Composer Glow
-// @namespace    https://github.com/lic2050/WorkBuddyX
-// @version      1.2.1
-// @description  WorkBuddy 侧边栏 Credits 余额卡片 + AI 工作时输入框流光。
-// @author       lic2050
-// @match        *://www.workbuddy.cn/*
-// @match        *://staging.workbuddy.cn/*
-// @match        *://open.workbuddy.cn/*
-// @match        *://workbuddy.cn/*
-// @match        *://localhost/*
-// @match        *://127.0.0.1/*
-// @grant        GM_xmlhttpRequest
-// @grant        GM_getValue
-// @grant        GM_setValue
-// @run-at       document-idle
-// @noframes
-// ==/UserScript==
-
 /*
- * WorkBuddyX — Credits balance card and composer glow for WorkBuddy.
+ * WorkBuddyX — 侧边栏 Credits 余额卡片 + AI 工作时输入框流光。
  *
- *   - Balance is read from WorkBuddy's own Credits endpoints
- *     (POST /billing/meter/get-user-resource-summary for personal accounts,
- *      POST /v2/billing/meter/get-enterprise-user-usage for enterprise accounts).
- *   - Reuses the page's own authenticated requests by observing fetch/XHR, so no token handling.
- *   - UI mounts by probing DOM candidates.
- *   - The composer glow uses an equal-perimeter-speed canvas animation.
+ * 只在 WorkBuddy 桌面客户端（Electron）里运行，由 client/injector.mjs 通过 CDP 注入。
+ *
+ *   - 余额走客户端内置 SDK 桥 window.wb.http，由主进程带鉴权代发
+ *     （POST /billing/meter/get-user-resource-summary），脚本不接触 token。
+ *   - UI 挂载点靠 DOM 探测，前端改版后自动重试。
+ *   - 流光使用 canvas 圆角矩形等周长匀速动画。
  */
 (function () {
   'use strict'
 
   // Supplied by the desktop-client injector. A newer build replaces the token, which
   // lets the stale copy's timers go dormant instead of fighting over the same nodes.
-  // Undefined in Tampermonkey, where only one copy ever runs.
   const alive = typeof __wbxAlive === 'function' ? __wbxAlive : () => true
 
   // ---------------------------------------------------------------------------
@@ -41,7 +21,6 @@
 
   const STORE_KEY = 'workbuddy-x.settings.v2'
   const PERSONAL_BILLING = '/billing/meter/get-user-resource-summary'
-  const ENTERPRISE_BILLING = '/v2/billing/meter/get-enterprise-user-usage'
   const RELEASES_API = 'https://api.github.com/repos/lic2050/WorkBuddyX/releases/latest'
   const UPDATE_TTL_MS = 10 * 60 * 1000
   const DEFAULT_REFRESH_MS = 60 * 1000
@@ -49,7 +28,7 @@
   // Fixed corner radius for the glow ring (the composer's own rounded corners are much
   // larger; a tighter ring reads better against them).
   const GLOW_CORNER_RADIUS = 22
-  const VERSION = '1.2.9'
+  const VERSION = '1.3.0'
 
   const PALETTES = [
     { id: 'stellar', label: '星途', colors: ['#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ec4899'] },
@@ -58,14 +37,13 @@
     { id: 'cyber', label: '赛博', colors: ['#00f5d4', '#00bbf9', '#9b5de5', '#f15bb5'] },
   ]
 
-  // Selectors verified against WorkBuddy Web's shipped frontend bundles (v1, 2026-12).
+  // Selectors verified against the client's renderer (renderer/index.html, 5.11.x).
   const DEFAULT_SETTINGS = {
     glow: true,
     speed: 1,
     palette: 'stellar',
     refreshMs: DEFAULT_REFRESH_MS,
     checkUpdates: true,
-    creditsSelector: '',
     sidebarSelector: '',
     composerSelector: '',
     sendSelector: '',
@@ -98,17 +76,11 @@
   const RUNNING_SELECTOR = '.send-button--stop, .send-button--sending, .conversation-input__stop-button'
 
   // ---------------------------------------------------------------------------
-  // Storage (works in Tampermonkey and in plain userscript environments)
+  // Storage
   // ---------------------------------------------------------------------------
-
-  const hasGM = typeof GM_getValue === 'function' && typeof GM_setValue === 'function'
 
   function storeGet(key, fallback) {
     try {
-      if (hasGM) {
-        const value = GM_getValue(key, undefined)
-        if (value !== undefined) return value
-      }
       const raw = localStorage.getItem(key)
       return raw === null ? fallback : JSON.parse(raw)
     } catch {
@@ -117,10 +89,7 @@
   }
 
   function storeSet(key, value) {
-    try {
-      if (hasGM) GM_setValue(key, value)
-      localStorage.setItem(key, JSON.stringify(value))
-    } catch {}
+    try { localStorage.setItem(key, JSON.stringify(value)) } catch {}
   }
 
   // Earlier builds shipped these as DEFAULT_SETTINGS, so they ended up in localStorage
@@ -146,7 +115,6 @@
       palette: PALETTES.some(p => p.id === source.palette) ? source.palette : 'stellar',
       refreshMs: Number.isFinite(refresh) && refresh >= 15_000 ? refresh : DEFAULT_REFRESH_MS,
       checkUpdates: typeof source.checkUpdates === 'boolean' ? source.checkUpdates : true,
-      creditsSelector: selector(source.creditsSelector),
       sidebarSelector: selector(source.sidebarSelector),
       composerSelector: selector(source.composerSelector),
       sendSelector: selector(source.sendSelector),
@@ -336,38 +304,13 @@
   // ---------------------------------------------------------------------------
 
   function httpGet(url, headers) {
-    return new Promise((resolve, reject) => {
-      if (typeof GM_xmlhttpRequest === 'function') {
-        GM_xmlhttpRequest({
-          method: 'GET',
-          url,
-          headers,
-          timeout: 15_000,
-          onload: response => resolve({ status: response.status, text: response.responseText }),
-          onerror: () => reject(new Error('network')),
-          ontimeout: () => reject(new Error('timeout')),
-        })
-        return
-      }
-      fetch(url, { headers, cache: 'no-store' })
-        .then(async response => resolve({ status: response.status, text: await response.text() }))
-        .catch(reject)
-    })
+    return fetch(url, { headers, cache: 'no-store', signal: AbortSignal.timeout(15_000) })
+      .then(async response => ({ status: response.status, text: await response.text() }))
   }
 
   // ---------------------------------------------------------------------------
-  // WorkBuddy Credits — read from the page's own authenticated billing requests
+  // WorkBuddy Credits — read through the client's SDK bridge
   // ---------------------------------------------------------------------------
-
-  const BILLING_PATHS = [PERSONAL_BILLING, ENTERPRISE_BILLING]
-  let lastBillingRequest = null
-
-  function isBillingUrl(value) {
-    try {
-      const path = new URL(String(value), location.href).pathname
-      return BILLING_PATHS.some(candidate => path.endsWith(candidate))
-    } catch { return false }
-  }
 
   /** Parse both WorkBuddy billing response shapes into { left, total, unlimited, plan }. */
   function parseBilling(text) {
@@ -396,91 +339,6 @@
     }
     if (left === 0 && total === 0) return null
     return { plan: 'personal', left, total, unlimited: false }
-  }
-
-  /** Observe the page's own fetch/XHR so we inherit WorkBuddy's auth without touching tokens. */
-  function observeBilling() {
-    const nativeFetch = window.fetch
-    if (typeof nativeFetch === 'function') {
-      window.fetch = function (input, init) {
-        const url = typeof input === 'string' ? input : (input && input.url) || ''
-        const match = isBillingUrl(url)
-        if (match && init) {
-          try {
-            lastBillingRequest = {
-              url: String(url),
-              method: init.method || 'POST',
-              body: init.body,
-              headers: { ...(init.headers || {}) },
-            }
-          } catch {}
-        }
-        return nativeFetch.apply(this, arguments).then(response => {
-          if (match) {
-            try {
-              response.clone().text().then(text => {
-                const parsed = parseBilling(text)
-                if (parsed) setBalance(parsed, '网络')
-              }).catch(() => {})
-            } catch {}
-          }
-          return response
-        })
-      }
-    }
-
-    const proto = XMLHttpRequest.prototype
-    const nativeOpen = proto.open
-    const nativeSend = proto.send
-    const nativeSetHeader = proto.setRequestHeader
-    proto.open = function (method, url) {
-      this.__wbxUrl = String(url)
-      this.__wbxMethod = method
-      this.__wbxHeaders = {}
-      return nativeOpen.apply(this, arguments)
-    }
-    proto.setRequestHeader = function (name, value) {
-      if (this.__wbxHeaders) this.__wbxHeaders[name] = value
-      return nativeSetHeader.apply(this, arguments)
-    }
-    proto.send = function (body) {
-      if (isBillingUrl(this.__wbxUrl)) {
-        lastBillingRequest = {
-          url: this.__wbxUrl,
-          method: this.__wbxMethod || 'POST',
-          body: body || '{}',
-          headers: { ...(this.__wbxHeaders || {}) },
-        }
-        this.addEventListener('load', () => {
-          const parsed = parseBilling(this.responseText || '')
-          if (parsed) setBalance(parsed, '网络')
-        })
-      }
-      return nativeSend.apply(this, arguments)
-    }
-  }
-
-  /** Fallback: scrape the Credits figure WorkBuddy already renders in its account menu. */
-  function readCreditsFromDom() {
-    const custom = settings.creditsSelector.trim()
-    const css = custom
-      ? [custom]
-      : ['[class*="credit" i]', '[class*="credits" i]', '[data-testid*="credit" i]', '[aria-label*="credit" i]']
-    for (const selector of css) {
-      let nodes = []
-      try { nodes = [...document.querySelectorAll(selector)] } catch { continue }
-      for (const node of nodes) {
-        if (node.closest('.wbx-card, .wbx-rail, .wbx-panel, .wbx-toast')) continue
-        const text = ((node.getAttribute('aria-label') || '') + ' ' + (node.textContent || '')).slice(0, 200)
-        const match = text.match(/([\d,]+(?:\.\d+)?)\s*(?:Credits|credits|积分)/i)
-          || text.match(/(?:Credits|积分)\s*[:：]?\s*([\d,]+(?:\.\d+)?)/i)
-        if (!match) continue
-        const value = Number(match[1].replace(/,/g, ''))
-        if (!Number.isFinite(value)) continue
-        return { plan: 'page', left: value, total: -1, unlimited: false }
-      }
-    }
-    return null
   }
 
   let balanceState = { phase: 'idle', left: 0, total: -1, unlimited: false, source: null }
@@ -539,21 +397,14 @@
   }
 
   /**
-   * Desktop client path.
-   *
    * The Electron renderer never issues the billing HTTP call itself — the main process
-   * does — so the fetch hook below has nothing to observe. `window.wb.http` is the SDK
-   * bridge that proxies those authenticated requests, so call it directly.
+   * does — so `window.wb.http` is the SDK bridge to call: it proxies those authenticated
+   * requests for us. The SDK is created after the shell boots, so wait for it instead of
+   * giving up on the first tick.
    */
-  /**
-   * The desktop client's SDK (`window.wb`) is created after the shell boots, so wait
-   * for it instead of giving up on the first tick.
-   */
-  // The SDK bridge only exists inside the Electron shell; in a plain browser there is
-  // nothing to wait for, so don't sit on a 20 s timer before trying the web path.
-  const IS_DESKTOP = typeof navigator !== 'undefined' && /Electron/i.test(navigator.userAgent)
+  const SDK_WAIT_MS = 6000
   let sdkWait = null
-  function whenSdkReady(timeoutMs = IS_DESKTOP ? 6000 : 0) {
+  function whenSdkReady(timeoutMs = SDK_WAIT_MS) {
     const ready = () => window.wb && window.wb.http && typeof window.wb.http.post === 'function'
     if (ready()) return Promise.resolve(window.wb)
     if (timeoutMs <= 0) return Promise.resolve(null)
@@ -589,7 +440,7 @@
     if (!sdk) return null
     try {
       const summary = await withTimeout(
-        sdk.http.post('/billing/meter/get-user-resource-summary', {}), SDK_CALL_TIMEOUT)
+        sdk.http.post(PERSONAL_BILLING, {}), SDK_CALL_TIMEOUT)
       const parsed = parseBilling(JSON.stringify(summary))
       if (parsed !== null) return { ...parsed, viaSdk: true }
     } catch {}
@@ -612,31 +463,9 @@
     }
     const viaSdk = await readCreditsViaSdk()
     if (viaSdk) { setBalance(viaSdk, '客户端'); return }
-    // Web path: WorkBuddy's own endpoint; fall back to the figure it renders in the account menu.
-    if (lastBillingRequest !== null) {
-      try {
-        const response = await fetch(lastBillingRequest.url, {
-          method: lastBillingRequest.method,
-          headers: { 'content-type': 'application/json', ...lastBillingRequest.headers },
-          body: lastBillingRequest.body || '{}',
-          credentials: 'include',
-          cache: 'no-store',
-          signal: AbortSignal.timeout(5000),
-        })
-        const parsed = parseBilling(await response.text())
-        if (parsed !== null) { setBalance(parsed, '网络'); return }
-      } catch {}
-    }
-    // The DOM guess has no total, so it would strip the progress bar off a card that is
-    // already showing a proper reading. Keep the good value and let the next tick retry.
-    const fromDom = readCreditsFromDom()
-    const hasFullReading = balanceState.phase === 'ready' && balanceState.total > 0
-    if (fromDom && !hasFullReading) { setBalance(fromDom, '页面'); return }
-    if (hasFullReading) return
-    balanceState = {
-      phase: lastBillingRequest === null ? 'loading' : 'error',
-      left: 0, total: -1, unlimited: false, source: null,
-    }
+    // Never downgrade a good reading: the timer will retry on the next tick.
+    if (balanceState.phase === 'ready' && balanceState.total > 0) return
+    balanceState = { phase: 'error', left: 0, total: -1, unlimited: false, source: null }
     paintCards()
   }
 
@@ -1078,7 +907,7 @@
           el('div', { class: 'wbx-row' },
             el('div', { class: 'wbx-copy' },
               el('div', {}, status),
-              el('div', { class: 'wbx-desc', text: '复用 WorkBuddy 自身请求读取 Credits，无需另外登录或填密钥。' }),
+              el('div', { class: 'wbx-desc', text: '通过客户端内置接口读取 Credits，无需另外登录或填密钥。' }),
             ),
             el('button', {
               type: 'button', class: 'wbx-btn', text: '刷新',
@@ -1174,7 +1003,6 @@
 
   injectStyles()
   syncPaletteVars()
-  observeBilling()
 
   const gear = el('button', {
     type: 'button', class: 'wbx-gear', title: 'WorkBuddyX 设置',

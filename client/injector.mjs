@@ -11,7 +11,7 @@
  * Nothing on disk inside WorkBuddy.app is touched, so app updates stay safe.
  *
  * Usage:  node injector.mjs [port]
- * Env:    WBX_PORT (default 9223), WBX_PAYLOAD (path to the userscript)
+ * Env:    WBX_PORT (default 9223), WBX_PAYLOAD (path to the payload script)
  */
 
 import { createHash } from 'node:crypto'
@@ -34,14 +34,14 @@ function log(message) {
 }
 
 /**
- * Reads the userscript and wraps it in a version guard.
+ * Reads the payload script and wraps it in a version guard.
  *
  * The guard is keyed by a content hash rather than a boolean: scripts registered by
  * `Page.addScriptToEvaluateOnNewDocument` survive the DevTools session that added them,
  * so after a daemon restart an older copy is still in the renderer. A boolean would make
  * that stale copy win; a hash lets the newest payload take over.
  *
- * Re-read on every attach so editing the userscript + reloading picks the change up.
+ * Re-read on every attach so editing the payload + reloading picks the change up.
  */
 function buildPayload() {
   const source = readFileSync(PAYLOAD_FILE, 'utf8')
