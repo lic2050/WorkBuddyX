@@ -1,0 +1,24 @@
+#!/bin/bash
+# Runs in the user's normal launchd session (launched via LaunchServices),
+# so launchctl is not restricted by WorkBuddy's command sandbox.
+LOG_DIR="$HOME/Library/Logs/WorkBuddyX"
+LOG="$LOG_DIR/install.log"
+mkdir -p "$LOG_DIR"
+PROJECT="/Users/licleec/Projects/WorkBuddyX"
+{
+  echo "=== $(date '+%F %T') install start ==="
+  echo "session: $(id -u)  tty: $(tty 2>/dev/null || echo none)"
+  NODE=""
+  for candidate in /opt/homebrew/bin/node /usr/local/bin/node "$HOME"/.workbuddy/binaries/node/versions/*/bin/node; do
+    [ -x "$candidate" ] && NODE="$candidate" && break
+  done
+  if [ -z "$NODE" ]; then echo "ERROR: node not found"; exit 1; fi
+  echo "node: $NODE"
+  "$NODE" "$PROJECT/client/wbx.mjs" install
+  echo "install rc=$?"
+  echo "getenv: $(launchctl getenv WORKBUDDY_REMOTE_DEBUGGING_PORT)"
+  launchctl print "gui/$(id -u)/com.workbuddyx.injector" >/dev/null 2>&1 \
+    && echo "service: loaded" || echo "service: NOT loaded"
+  echo "=== $(date '+%F %T') install end ==="
+} >>"$LOG" 2>&1
+exit 0

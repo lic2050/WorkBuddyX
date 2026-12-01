@@ -1,0 +1,20 @@
+#!/bin/bash
+# 退出并重新打开 WorkBuddy，使其继承 WORKBUDDY_REMOTE_DEBUGGING_PORT。
+LOG="$HOME/Library/Logs/WorkBuddyX/restart.log"
+mkdir -p "$(dirname "$LOG")"
+{
+  echo "=== $(date '+%F %T') restart ==="
+  osascript -e 'tell application "WorkBuddy" to quit' 2>&1 || echo "osascript quit failed"
+  for _ in $(seq 1 50); do
+    pgrep -f "WorkBuddy.app/Contents/Frameworks/WorkBuddy Helper" >/dev/null || break
+    sleep 0.3
+  done
+  if pgrep -f "WorkBuddy.app/Contents/Frameworks/WorkBuddy Helper" >/dev/null; then
+    echo "graceful quit timed out, force stopping"
+    pkill -f "WorkBuddy.app/Contents/MacOS/Electron"
+    sleep 2
+  fi
+  echo "port env: $(launchctl getenv WORKBUDDY_REMOTE_DEBUGGING_PORT)"
+  open -a WorkBuddy && echo "relaunched"
+} >>"$LOG" 2>&1
+exit 0
